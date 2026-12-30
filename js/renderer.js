@@ -509,7 +509,11 @@ export function renderMainForecastCanvas(canvas, renderState = {}) {
       ctx.fillStyle = pal.primaryRibbon80;
       ctx.fillRect(lx, ly - 9, 12, 9);
       ctx.fillStyle = pal.textMuted;
-      ctx.fillText(`${renderState.innerLevel || 80}% & ${renderState.outerLevel || 95}% Prediction Intervals`, lx + 16, ly - 1);
+      // Fall back to a short label when the full one would run off the canvas
+      const levels = `${renderState.innerLevel || 80}% & ${renderState.outerLevel || 95}%`;
+      const fullLabel = `${levels} Prediction Intervals`;
+      const fits = lx + 16 + ctx.measureText(fullLabel).width <= width - 4;
+      ctx.fillText(fits ? fullLabel : `${levels} PI`, lx + 16, ly - 1);
       lx += 190;
     }
   }
