@@ -528,10 +528,20 @@ export function encodeStateToHash(stateSnapshot) {
       boxCoxLambda: stateSnapshot.boxCoxLambda ?? 0.5,
       biasAdjust: Boolean(stateSnapshot.biasAdjust),
       explanationLevel: stateSnapshot.explanationLevel || "standard",
-      pts: (stateSnapshot.observations || []).map(o => [
-        o.timestamp,
-        o.value !== null && Number.isFinite(o.value) ? Number(o.value.toFixed(4)) : null
-      ])
+      pts: (stateSnapshot.observations || []).map(o => {
+        const point = [
+          o.timestamp,
+          o.value !== null && Number.isFinite(o.value) ? Number(o.value.toFixed(4)) : null
+        ];
+        if (o.predictors && typeof o.predictors === "object" && Object.keys(o.predictors).length > 0) {
+          const predictors = {};
+          for (const [key, raw] of Object.entries(o.predictors)) {
+            predictors[key] = raw !== null && Number.isFinite(Number(raw)) ? Number(raw) : null;
+          }
+          point.push(predictors);
+        }
+        return point;
+      })
     };
     const json = JSON.stringify(compact);
     const b64 = typeof btoa === "function"
@@ -566,11 +576,20 @@ export function decodeStateFromHash(hashString) {
       boxCoxLambda: Number(parsed.boxCoxLambda ?? 0.5),
       biasAdjust: Boolean(parsed.biasAdjust),
       explanationLevel: parsed.explanationLevel || "standard",
-      observations: parsed.pts.map((pair, idx) => ({
-        obs_id: `pt_${idx + 1}`,
-        timestamp: String(pair[0]),
-        value: pair[1] !== null && Number.isFinite(Number(pair[1])) ? Number(pair[1]) : null
-      }))
+      observations: parsed.pts.map((pair, idx) => {
+        const predictors = {};
+        if (pair[2] && typeof pair[2] === "object" && !Array.isArray(pair[2])) {
+          for (const [key, raw] of Object.entries(pair[2])) {
+            predictors[key] = raw !== null && Number.isFinite(Number(raw)) ? Number(raw) : null;
+          }
+        }
+        return {
+          obs_id: `pt_${idx + 1}`,
+          timestamp: String(pair[0]),
+          value: pair[1] !== null && Number.isFinite(Number(pair[1])) ? Number(pair[1]) : null,
+          predictors
+        };
+      })
     };
   } catch (_err) {
     return null;

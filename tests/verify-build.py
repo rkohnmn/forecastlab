@@ -67,8 +67,10 @@ def main() -> int:
 
         # Fail if any external HTTP/HTTPS script or stylesheet CDN is loaded
         ext_cdn = re.findall(r'<(?:script|link)[^>]+(?:src|href)=["\']https?://[^"\']+["\']', html)
-        if ext_cdn:
-            ext_filtered = [u for u in ext_cdn if "rkohnmn.github.io" not in u and "datasense-studio" not in u]
+        ext_filtered = [
+            u for u in ext_cdn
+            if "rkohnmn.github.io" not in u and "datasense-studio" not in u
+        ]
         if ext_filtered:
             errors.append(f"EXTERNAL_CDN_PROHIBITED: {ext_filtered}")
 

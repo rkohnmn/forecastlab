@@ -2148,7 +2148,11 @@ function evaluateETSRecursion(y, spec, params, m = 12) {
   const alpha = Math.max(0.0001, Math.min(0.9999, params.alpha));
   const beta = params.beta !== undefined ? Math.max(0.0, Math.min(alpha, params.beta)) : 0.0;
   const gamma = params.gamma !== undefined ? Math.max(0.0, Math.min(1.0 - alpha, params.gamma)) : 0.0;
-  const phi = params.phi !== undefined ? Math.max(0.80, Math.min(0.999, params.phi)) : 1.0;
+  // Damping applies only to ETS(A,Ad,N). Undamped Holt and Holt-Winters
+  // specifications must keep phi = 1 even if a caller supplies a slider value.
+  const phi = spec === "ETS_AAdN"
+    ? Math.max(0.80, Math.min(0.98, params.phi !== undefined ? params.phi : 0.92))
+    : 1.0;
 
   let l = params.l0 !== undefined ? params.l0 : y[0];
   let b = params.b0 !== undefined ? params.b0 : (T > 1 ? y[1] - y[0] : 0.0);
@@ -2192,15 +2196,16 @@ function evaluateETSRecursion(y, spec, params, m = 12) {
       s[t % m] = sPrev + gamma * err;
       sse += err * err;
     } else if (spec === "ETS_MAM") {
-      const base = (l + phi * b) * sPrev;
+      const prevLevelTrend = l + phi * b;
+      const base = prevLevelTrend * sPrev;
       mu = Math.abs(base) > EPSILON ? base : EPSILON;
       const rawErr = y[t] - mu;
       const relErr = rawErr / mu;
       fitted[t] = mu;
       residuals[t] = rawErr;
       innovations[t] = relErr;
-      l = (l + phi * b) * (1.0 + alpha * relErr);
-      b = phi * b + beta * (l + phi * b) * relErr;
+      l = prevLevelTrend * (1.0 + alpha * relErr);
+      b = phi * b + beta * prevLevelTrend * relErr;
       s[t % m] = sPrev * (1.0 + gamma * relErr);
       sse += relErr * relErr;
       logLikTerm += Math.log(Math.abs(mu));
@@ -2287,7 +2292,9 @@ export function fitETSModel(rawValues, timestamps, config = {}) {
     alpha: config.alpha !== undefined ? Number(config.alpha) : 0.3,
     beta: config.beta !== undefined ? Number(config.beta) : 0.05,
     gamma: config.gamma !== undefined ? Number(config.gamma) : 0.1,
-    phi: config.phi !== undefined ? Number(config.phi) : (requestedSpec === "ETS_AAdN" ? 0.92 : 1.0),
+    phi: requestedSpec === "ETS_AAdN"
+      ? (config.phi !== undefined ? Number(config.phi) : 0.92)
+      : 1.0,
     l0: init.l0,
     b0: init.b0,
     s0: init.s0
@@ -2402,10 +2409,11 @@ export function fitETSModel(rawValues, timestamps, config = {}) {
       for (let h = 1; h <= horizon; h++) {
         const sIdx = (T + h - 1) % m;
         const eps = prng.nextGaussian(0, sigma);
-        const ySim = (simL + simB) * simS[sIdx] * (1.0 + eps);
+        const prevLevelTrend = simL + simB;
+        const ySim = prevLevelTrend * simS[sIdx] * (1.0 + eps);
         simPaths[h - 1][rep] = ySim;
-        simL = (simL + simB) * (1.0 + alpha * eps);
-        simB = simB + beta * (simL + simB) * eps;
+        simL = prevLevelTrend * (1.0 + alpha * eps);
+        simB = simB + beta * prevLevelTrend * eps;
         simS[sIdx] = simS[sIdx] * (1.0 + gamma * eps);
       }
     }
