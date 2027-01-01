@@ -213,12 +213,17 @@ function loadPresetDataset(presetId, recordUndo = true) {
   appState.frequencyOverride = preset.frequency;
   appState.seasonalPeriodOverride = preset.seasonalPeriod;
   appState.modelType = preset.defaultModel || "NAIVE";
+  // Seasonal dummies are collinear with purely seasonal exogenous predictors
+  // such as the electricity-demand temperature index.
+  appState.regSeasonalType = preset.hasPredictors ? "none" : "dummies";
   appState.activeScenarioResult = null;
 
   const mInput = document.getElementById("val-m-override");
   if (mInput) mInput.value = String(preset.seasonalPeriod);
   const modelSelect = document.getElementById("studio-model-select");
   if (modelSelect) modelSelect.value = appState.modelType;
+  const seasonalSelect = document.getElementById("reg-seasonal-type");
+  if (seasonalSelect) seasonalSelect.value = appState.regSeasonalType;
   const presetSelect = document.getElementById("global-preset-select");
   if (presetSelect) presetSelect.value = presetId;
 
@@ -255,6 +260,10 @@ function recomputeAll() {
   appState.imputedObservations = imputed;
   const numericValues = imputed.map(o => o.value);
   const timestamps = imputed.map(o => o.timestamp);
+  // Keep recorded missing values for evaluation so training-only imputation
+  // cannot read held-out observations.
+  const evaluationValues = val.observations.map(o => o.value);
+  const evaluationPredictors = val.observations.map(o => o.predictors || {});
   const m = val.seasonalPeriod || 1;
 
   appState.features = extractSeriesFeatures(numericValues, m);
@@ -266,11 +275,12 @@ function recomputeAll() {
   // Compute Chronological Holdout evaluation
   const splitIdx = Math.max(4, Math.floor(numericValues.length * (appState.evalInitPct / 100)));
   appState.holdoutResult = evaluateChronologicalHoldout(
-    numericValues,
+    evaluationValues,
     timestamps,
     {
       ...modelCfg,
-      allPredictors: imputed.map(o => o.predictors || {}),
+      imputationMethod: appState.imputationMethod,
+      allPredictors: evaluationPredictors,
       allowRealizedPredictorsInBacktest: !appState.evalLeakageGuard
     },
     splitIdx
@@ -560,19 +570,25 @@ function updateUnderstandUI() {
 
   const tbody = document.getElementById("understand-obs-tbody");
   tbody.innerHTML = appState.imputedObservations.map((obs, idx) => {
-    const rawMissing = appState.rawObservations[idx]?.value === null;
+    const rawIdx = Number.isInteger(obs.originalRowIndex) ? obs.originalRowIndex : idx;
+    const rawMissing = appState.rawObservations[rawIdx]?.value === null;
     const statusBadge = rawMissing
       ? (obs.isImputed ? `<span class="status-pill status-warn">IMPUTED (${appState.imputationMethod})</span>` : `<span class="status-pill status-err">MISSING (NA)</span>`)
       : (obs.isZero ? `<span class="status-pill status-warn">GENUINE ZERO</span>` : `<span class="status-pill status-ok">OBSERVED</span>`);
 
     return `<tr>
       <td>${escapeHtml(obs.obs_id)}</td>
-      <td><input type="text" class="control-input mono obs-ts-input" aria-label="Timestamp for observation ${idx+1}" data-idx="${idx}" value="${escapeHtml(obs.timestamp)}" style="padding:2px 5px; font-size:12px;"></td>
-      <td class="num"><input type="number" step="any" class="control-input mono obs-val-input" aria-label="Value for observation ${idx+1}" data-idx="${idx}" value="${obs.value !== null ? obs.value : ""}" style="padding:2px 5px; font-size:12px; text-align:right;"></td>
+      <td><input type="text" class="control-input mono obs-ts-input" aria-label="Timestamp for observation ${idx+1}" data-idx="${rawIdx}" value="${escapeHtml(obs.timestamp)}" style="padding:2px 5px; font-size:12px;"></td>
+      <td class="num"><input type="number" step="any" class="control-input mono obs-val-input" aria-label="Value for observation ${idx+1}" data-idx="${rawIdx}" value="${obs.value !== null ? obs.value : ""}" style="padding:2px 5px; font-size:12px; text-align:right;"></td>
       <td>${statusBadge}</td>
-      <td><button type="button" class="btn btn-sm obs-del-btn" data-idx="${idx}">✕</button></td>
+      <td><button type="button" class="btn btn-sm obs-del-btn" data-idx="${rawIdx}">✕</button></td>
     </tr>`;
   }).join("");
+}
+
+function rawIndexForDisplayIndex(displayIdx) {
+  const obs = appState.imputedObservations[displayIdx] || appState.validation?.observations?.[displayIdx];
+  return Number.isInteger(obs?.originalRowIndex) ? obs.originalRowIndex : displayIdx;
 }
 
 /**
@@ -637,8 +653,8 @@ function runModelComparisonSuite() {
   const feats = appState.features;
   if (!val || !val.valid) return;
 
-  const vals = appState.imputedObservations.map(o => o.value);
-  const ts = appState.imputedObservations.map(o => o.timestamp);
+  const vals = (appState.validation?.observations || appState.imputedObservations).map(o => o.value);
+  const ts = (appState.validation?.observations || appState.imputedObservations).map(o => o.timestamp);
   const m = val.seasonalPeriod || 1;
   const hasPreds = Boolean(appState.datasetMeta?.hasPredictors);
 
@@ -674,8 +690,9 @@ function runModelComparisonSuite() {
       {
         ...baseCfg,
         modelType: cType,
-        allPredictors: appState.imputedObservations.map(o => o.predictors || {}),
-        allowRealizedPredictorsInBacktest: true
+        imputationMethod: appState.imputationMethod,
+        allPredictors: (appState.validation?.observations || appState.imputedObservations).map(o => o.predictors || {}),
+        allowRealizedPredictorsInBacktest: !appState.evalLeakageGuard
       },
       splitIdx
     );
@@ -696,7 +713,9 @@ function runModelComparisonSuite() {
   // Render Synchronized Multi-Model Forecast Overlay (Part 17.2)
   const compCanvas = document.getElementById("canvas-comparison-overlay");
   if (compCanvas && rows.length > 0) {
-    const topFits = rows.slice(0, 4).map(r => fitForecastModel(vals, ts, { ...baseCfg, modelType: r.modelType })).filter(f => f.valid);
+    const overlayVals = appState.imputedObservations.map(o => o.value);
+    const overlayTs = appState.imputedObservations.map(o => o.timestamp);
+    const topFits = rows.slice(0, 4).map(r => fitForecastModel(overlayVals, overlayTs, { ...baseCfg, modelType: r.modelType })).filter(f => f.valid);
     renderMainForecastCanvas(compCanvas, {
       isDark: appState.isDark,
       observations: appState.imputedObservations,
@@ -735,14 +754,16 @@ function runModelComparisonSuite() {
 function runEvaluationSuite() {
   const val = appState.validation;
   if (!val || !val.valid) return;
-  const vals = appState.imputedObservations.map(o => o.value);
-  const ts = appState.imputedObservations.map(o => o.timestamp);
+  const evaluationObs = appState.validation?.observations || appState.imputedObservations;
+  const vals = evaluationObs.map(o => o.value);
+  const ts = evaluationObs.map(o => o.timestamp);
   const m = val.seasonalPeriod || 1;
   const initWin = Math.max(6, Math.floor(vals.length * (appState.evalInitPct / 100)));
 
   const cfg = {
     ...buildActiveModelConfig(appState.imputedObservations, m, val.inferredFrequency),
-    allPredictors: appState.imputedObservations.map(o => o.predictors || {}),
+    imputationMethod: appState.imputationMethod,
+    allPredictors: evaluationObs.map(o => o.predictors || {}),
     allowRealizedPredictorsInBacktest: !appState.evalLeakageGuard
   };
 
@@ -1103,7 +1124,7 @@ function bindAllEvents() {
       boxCoxLambda: appState.boxCoxLambda,
       biasAdjust: appState.biasAdjust,
       explanationLevel: appState.explanationLevel,
-      observations: appState.imputedObservations
+      observations: appState.rawObservations
     });
     if (window.history?.replaceState) {
       window.history.replaceState(null, "", hash);
@@ -1283,12 +1304,12 @@ function bindAllEvents() {
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
     const idx = proj.toStepIndex(px);
-    if (idx >= 0 && idx < appState.rawObservations.length) {
+    if (idx >= 0 && idx < appState.imputedObservations.length) {
       const obsVal = appState.imputedObservations[idx]?.value;
       if (obsVal !== null && Math.abs(proj.toScreenY(obsVal) - py) <= 16) {
         pushUndoSnapshot();
         isDraggingPoint = true;
-        draggedPointIndex = idx;
+        draggedPointIndex = rawIndexForDisplayIndex(idx);
         mainCanvas.setPointerCapture?.(e.pointerId);
       }
     }
@@ -1367,13 +1388,19 @@ function bindAllEvents() {
     }
     pushUndoSnapshot();
     appState.presetId = "custom_series";
+    const predictorNames = [...new Set(parsed.observations.flatMap(o => Object.keys(o.predictors || {})))];
     appState.datasetMeta = {
       id: "custom_series",
       title: "User Imported Time Series",
       unit: "Units",
-      hasPredictors: Object.keys(parsed.observations[0]?.predictors || {}).length > 0,
-      predictorNames: Object.keys(parsed.observations[0]?.predictors || {})
+      hasPredictors: predictorNames.length > 0,
+      predictorNames
     };
+    if (predictorNames.length > 0) {
+      appState.regSeasonalType = "none";
+      const seasonalSelect = document.getElementById("reg-seasonal-type");
+      if (seasonalSelect) seasonalSelect.value = appState.regSeasonalType;
+    }
     appState.rawObservations = parsed.observations;
     recomputeAll();
     showToast(`Imported ${parsed.observations.length} observations.`);
@@ -1399,6 +1426,11 @@ function bindAllEvents() {
         appState.presetId = parsed.metadata.id;
         appState.datasetMeta = parsed.metadata;
         appState.rawObservations = parsed.observations;
+        if (parsed.metadata.hasPredictors) {
+          appState.regSeasonalType = "none";
+          const seasonalSelect = document.getElementById("reg-seasonal-type");
+          if (seasonalSelect) seasonalSelect.value = appState.regSeasonalType;
+        }
         recomputeAll();
         showToast(`Loaded DataSense JSON (${parsed.observations.length} observations).`);
         return;
@@ -1676,6 +1708,12 @@ function bindAllEvents() {
       presetId: appState.presetId,
       modelType: appState.modelType,
       horizon: appState.horizon,
+      seasonalPeriod: appState.seasonalPeriodOverride,
+      frequency: appState.frequencyOverride,
+      transformType: appState.transformType,
+      boxCoxLambda: appState.boxCoxLambda,
+      biasAdjust: appState.biasAdjust,
+      explanationLevel: appState.explanationLevel,
       observations: appState.rawObservations
     });
     updateMethodsUI();
@@ -1884,6 +1922,53 @@ function renderMathHTML(input) {
   return s;
 }
 
+function restoreWorkspaceState(saved) {
+  const preset = PRESET_DATASETS[saved.presetId];
+  appState.presetId = saved.presetId || (preset ? preset.id : "custom_series");
+  appState.modelType = saved.modelType || preset?.defaultModel || "NAIVE";
+  appState.horizon = Number(saved.horizon || 12);
+  appState.rawObservations = saved.observations.map(o => ({
+    ...o,
+    predictors: o.predictors ? { ...o.predictors } : {}
+  }));
+  if (saved.transformType) appState.transformType = saved.transformType;
+  if (saved.boxCoxLambda !== undefined) appState.boxCoxLambda = Number(saved.boxCoxLambda);
+  if (saved.biasAdjust !== undefined) appState.biasAdjust = Boolean(saved.biasAdjust);
+  if (saved.explanationLevel) appState.explanationLevel = saved.explanationLevel;
+
+  if (preset) {
+    appState.datasetMeta = { ...preset };
+    appState.frequencyOverride = saved.frequency || preset.frequency;
+    appState.seasonalPeriodOverride = Number(saved.seasonalPeriod || preset.seasonalPeriod);
+    appState.regSeasonalType = preset.hasPredictors ? "none" : "dummies";
+  } else {
+    const predictorNames = [...new Set(appState.rawObservations.flatMap(o => Object.keys(o.predictors || {})))];
+    appState.datasetMeta = {
+      id: appState.presetId,
+      title: saved.title || "Restored Time Series",
+      unit: saved.unit || "Units",
+      hasPredictors: predictorNames.length > 0,
+      predictorNames
+    };
+    appState.frequencyOverride = saved.frequency || "auto";
+    appState.seasonalPeriodOverride = Number(saved.seasonalPeriod || 12);
+    if (predictorNames.length > 0) appState.regSeasonalType = "none";
+  }
+
+  const modelSelect = document.getElementById("studio-model-select");
+  if (modelSelect) modelSelect.value = appState.modelType;
+  const seasonalSelect = document.getElementById("reg-seasonal-type");
+  if (seasonalSelect) seasonalSelect.value = appState.regSeasonalType;
+  const presetSelect = document.getElementById("global-preset-select");
+  if (presetSelect && preset) presetSelect.value = preset.id;
+  const mInput = document.getElementById("val-m-override");
+  if (mInput) mInput.value = String(appState.seasonalPeriodOverride);
+  const horizonSlider = document.getElementById("studio-horizon-slider");
+  if (horizonSlider) horizonSlider.value = String(appState.horizon);
+  const horizonVal = document.getElementById("studio-horizon-val");
+  if (horizonVal) horizonVal.textContent = `${appState.horizon} steps`;
+}
+
 /**
  * Initialize ForecastLab on DOM Ready
  */
@@ -1893,26 +1978,14 @@ function initForecastLab() {
   // Check URL Hash State first, then saved localStorage session, else default preset
   const hashDecoded = decodeStateFromHash(window.location.hash);
   if (hashDecoded && Array.isArray(hashDecoded.observations) && hashDecoded.observations.length >= 3) {
-    appState.presetId = hashDecoded.presetId;
-    appState.modelType = hashDecoded.modelType;
-    appState.horizon = hashDecoded.horizon;
-    appState.seasonalPeriodOverride = hashDecoded.seasonalPeriod;
-    appState.frequencyOverride = hashDecoded.frequency;
-    appState.transformType = hashDecoded.transformType;
-    appState.boxCoxLambda = hashDecoded.boxCoxLambda;
-    appState.biasAdjust = hashDecoded.biasAdjust;
-    appState.explanationLevel = hashDecoded.explanationLevel;
-    appState.rawObservations = hashDecoded.observations;
+    restoreWorkspaceState(hashDecoded);
     recomputeAll();
     return;
   }
 
   const saved = loadSessionFromStorage();
   if (saved && Array.isArray(saved.observations) && saved.observations.length >= 3) {
-    appState.presetId = saved.presetId || "airline_passengers";
-    appState.modelType = saved.modelType || "ETS_MAM";
-    appState.horizon = saved.horizon || 12;
-    appState.rawObservations = saved.observations;
+    restoreWorkspaceState(saved);
     recomputeAll();
     return;
   }
